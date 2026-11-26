@@ -21,6 +21,31 @@ constexpr int kNumPixels = kPatchSize * kPatchSize;  // = number of residuals
 constexpr int kNumParams = 4;                        // theta, tx, ty, phi
 constexpr int kWindowSize = 48;                      // template gradient window, kWindowSize x kWindowSize x (Ix, Iy)
 
+// Number of partial sums of each sum of pass 1, equal to the latency of a float addition in the HLS kernel (8 cycles
+// at 5 ns). A sum S += x carried from one pixel to the next makes each pixel wait for the addition of the previous one,
+// so the pipeline could start a pixel only every 8 cycles. With 8 partial sums, a partial sum is added to only every
+// 8th pixel, by then its previous addition is finished, and a pixel can start every cycle.
+constexpr int kNumPartialSums = 8;
+
+// Adds x to the oldest partial sum, the last one, and puts the result first: a partial sum is added to again only
+// kNumPartialSums calls later. A shift register rather than part[i % kNumPartialSums], so that every index is a
+// constant: with an index known only at run time, HLS cannot tell that consecutive pixels add to different partial
+// sums and keeps waiting for the previous addition.
+template <typename T>
+inline void accumulate(T part[kNumPartialSums], T x) {
+  const T sum = part[kNumPartialSums - 1] + x;
+  for (int l = kNumPartialSums - 1; l > 0; --l)
+    part[l] = part[l - 1];
+  part[0] = sum;
+}
+
+// Sum of the partial sums, as a tree of 3 levels of additions.
+template <typename T>
+inline T reduce(const T part[kNumPartialSums]) {
+  static_assert(kNumPartialSums == 8, "reduce() is written for 8 partial sums");
+  return ((part[0] + part[4]) + (part[2] + part[6])) + ((part[1] + part[5]) + (part[3] + part[7]));
+}
+
 // ceres::CubicHermiteSpline for one value. The cubic goes through p1 at s = 0 and p2 at s = 1, with the slopes
 // (p2 - p0) / 2 and (p3 - p1) / 2 there. Returns its value f and its slope dfds at s, same expressions as Ceres.
 template <typename T>
@@ -82,7 +107,8 @@ inline bool bicubic(const T window[kWindowSize][kWindowSize][2], int row0, int c
 // For pixel i, with q the position where the template gradient g is read, v = (cos phi, sin phi) and a = g . v:
 //   r_i  = a_i / sqrt(S) + e_i / |e|,           S = 1e-3 + sum_j a_j^2
 //   J_ik = (da_i/dk - a_i * P_k / S) / sqrt(S),  P_k = sum_j a_j * da_j/dk
-// S and the four sums P_k need every pixel, hence two passes over the patch.
+// S and the four sums P_k need every pixel, hence two passes over the patch. Each sum is accumulated as
+// kNumPartialSums partial sums, added together at the end of pass 1, so its rounding differs from a sum in pixel order.
 template <typename T>
 int costKernel(const T window[kWindowSize][kWindowSize][2], int row0, int col0, const T event_term[kNumPixels],
                T origin_x, T origin_y, T theta, T tx, T ty, T phi, bool with_jacobian, T residuals[kNumPixels],
@@ -97,9 +123,14 @@ int costKernel(const T window[kWindowSize][kWindowSize][2], int row0, int col0, 
   T a_pix[kNumPixels];
   T da_pix[kNumPixels][kNumParams];
 
-  // Pass 1: a_i and its derivatives, sums S and P_k
-  T S = T(1e-3);
-  T P[kNumParams] = {T(0), T(0), T(0), T(0)};  // sum of a_j * d a_j / d(theta, tx, ty, phi)
+  // Pass 1: a_i and its derivatives, partial sums of S and P_k
+  T S_part[kNumPartialSums];             // of a_j^2
+  T P_part[kNumParams][kNumPartialSums];  // of a_j * d a_j / d(theta, tx, ty, phi)
+  for (int l = 0; l < kNumPartialSums; ++l) {
+    S_part[l] = T(0);
+    for (int k = 0; k < kNumParams; ++k)
+      P_part[k][l] = T(0);
+  }
   int outside = 0;
   for (int y = 0; y < kPatchSize; ++y) {
     for (int x = 0; x < kPatchSize; ++x) {
@@ -116,7 +147,7 @@ int costKernel(const T window[kWindowSize][kWindowSize][2], int row0, int col0, 
 
       const T a = g[0] * vx + g[1] * vy;
       a_pix[i] = a;
-      S += a * a;
+      accumulate(S_part, a * a);
       if (!with_jacobian)
         continue;
 
@@ -128,9 +159,13 @@ int costKernel(const T window[kWindowSize][kWindowSize][2], int row0, int col0, 
       da_pix[i][2] = a_y;                                   // ty
       da_pix[i][3] = -g[0] * vy + g[1] * vx;                // phi: g . (-sin phi, cos phi)
       for (int k = 0; k < kNumParams; ++k)
-        P[k] += a * da_pix[i][k];
+        accumulate(P_part[k], a * da_pix[i][k]);
     }
   }
+  const T S = T(1e-3) + reduce(S_part);
+  T P[kNumParams];
+  for (int k = 0; k < kNumParams; ++k)
+    P[k] = reduce(P_part[k]);
 
   // Pass 2: normalize. r_i = a_i / sqrt(S) + e_i / |e|, J_ik = (da_i/dk - a_i * P_k / S) / sqrt(S)
   const T inv_sqrt_S = T(1.0) / std::sqrt(S);
