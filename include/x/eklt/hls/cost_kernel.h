@@ -58,14 +58,28 @@ inline void cubicHermite(T p0, T p1, T p2, T p3, T s, T &f, T &dfds) {
   dfds = c + s * (T(2.0) * b + T(3.0) * a * s);
 }
 
-// index into the window, clamped to its edge as ceres::Grid2D clamps to the edge of its grid
-inline int clampToWindow(int i) { return i < 0 ? 0 : (i > kWindowSize - 1 ? kWindowSize - 1 : i); }
+// first row or column of the 4x4 cells, clamped so that the 4 cells stay inside the window
+inline int clampBlockStart(int i) { return i < 0 ? 0 : (i > kWindowSize - 4 ? kWindowSize - 4 : i); }
+
+// The value among v0 .. v3 that the run-time index s (0 .. 3) selects: a 4-input multiplexer.
+template <typename T>
+inline T select4(int s, T v0, T v1, T v2, T v3) {
+  return s == 0 ? v0 : (s == 1 ? v1 : (s == 2 ? v2 : v3));
+}
 
 // ceres::BiCubicInterpolator::Evaluate(r, c) on the window. r, c: image row and column of the point. window[0][0] is
 // the image cell (row0, col0). Returns the gradient f = (Ix, Iy) at the point and its slopes along the rows (dfdr) and
 // the columns (dfdc). The fraction inside the cell comes from the image coordinates, as in Ceres, the window only
-// shifts the indexes. Returns false if the 4x4 cells around the point are not all inside the window: the values are
-// then those of the window edge, not of the image.
+// shifts the indexes. Returns false if the 4x4 cells around the point are not all inside the window: the values then
+// come from the 4x4 cells at the window edge, not from the image.
+//
+// The 4x4 cells are read by bank of the HLS kernel, whose window is split cyclically by 4 along the rows and the
+// columns: bank (br, bc) holds the cells whose row mod 4 = br and column mod 4 = bc. 4 consecutive rows hold each row
+// bank once, so each bank holds exactly one of the 16 cells. The loops go over the banks (br, bc), constants once
+// unrolled, and read row 4 * ar + br, column 4 * ac + bc, which HLS maps to bank (br, bc) at address (ar, ac). Each
+// bank is then read once per call. Looping over the rows of the block instead, as Ceres does, gives rows whose bank is
+// known only at run time, and every read goes to all the banks. The values are then put back in the order of the
+// block: row j of the block is in bank (first row + j) mod 4.
 template <typename T>
 inline bool bicubic(const T window[kWindowSize][kWindowSize][2], int row0, int col0, T r, T c,
                     T f[2], T dfdr[2], T dfdc[2]) {
@@ -76,16 +90,42 @@ inline bool bicubic(const T window[kWindowSize][kWindowSize][2], int row0, int c
   // the 4x4 cells: rows row-1 .. row+2, columns col-1 .. col+2, in window indexes
   const int wr = row - row0, wc = col - col0;
   const bool inside = wr - 1 >= 0 && wr + 2 <= kWindowSize - 1 && wc - 1 >= 0 && wc + 2 <= kWindowSize - 1;
-  const int c0 = clampToWindow(wc - 1), c1 = clampToWindow(wc), c2 = clampToWindow(wc + 1), c3 = clampToWindow(wc + 2);
+  const int r_first = clampBlockStart(wr - 1), c_first = clampBlockStart(wc - 1);
+
+  // read by bank: the cell of bank (br, bc) is at row 4 * ar + br, column 4 * ac + bc, with ar = (r_first + 3 - br) / 4
+  // (r_first >= 0, so >> 2 is the division)
+  T bank[4][4][2];
+  for (int br = 0; br < 4; ++br) {
+    const int ar = (r_first + 3 - br) >> 2;
+    for (int bc = 0; bc < 4; ++bc) {
+      const int ac = (c_first + 3 - bc) >> 2;
+      for (int k = 0; k < 2; ++k)
+        bank[br][bc][k] = window[4 * ar + br][4 * ac + bc][k];
+    }
+  }
+
+  // back in the order of the block, columns first, then rows: column m of the block is in column bank
+  // (c_first + m) mod 4, row j in row bank (r_first + j) mod 4
+  T by_col[4][4][2];  // [row bank][column of the block][k]
+  for (int m = 0; m < 4; ++m) {
+    const int bc = (c_first + m) & 3;
+    for (int br = 0; br < 4; ++br)
+      for (int k = 0; k < 2; ++k)
+        by_col[br][m][k] = select4(bc, bank[br][0][k], bank[br][1][k], bank[br][2][k], bank[br][3][k]);
+  }
+  T cell[4][4][2];  // [row of the block][column of the block][k]
+  for (int j = 0; j < 4; ++j) {
+    const int br = (r_first + j) & 3;
+    for (int m = 0; m < 4; ++m)
+      for (int k = 0; k < 2; ++k)
+        cell[j][m][k] = select4(br, by_col[0][m][k], by_col[1][m][k], by_col[2][m][k], by_col[3][m][k]);
+  }
 
   // along each of the 4 rows: value and slope along the columns at sc
   T f_row[4][2], dfdc_row[4][2];
-  for (int j = 0; j < 4; ++j) {
-    const int y = clampToWindow(wr - 1 + j);
+  for (int j = 0; j < 4; ++j)
     for (int k = 0; k < 2; ++k)
-      cubicHermite(window[y][c0][k], window[y][c1][k], window[y][c2][k], window[y][c3][k], sc, f_row[j][k],
-                   dfdc_row[j][k]);
-  }
+      cubicHermite(cell[j][0][k], cell[j][1][k], cell[j][2][k], cell[j][3][k], sc, f_row[j][k], dfdc_row[j][k]);
 
   // across the rows at sr: the value and the slope along the rows, then the slope along the columns
   for (int k = 0; k < 2; ++k) {
