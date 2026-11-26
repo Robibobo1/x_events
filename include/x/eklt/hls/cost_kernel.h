@@ -21,16 +21,20 @@ constexpr int kNumPixels = kPatchSize * kPatchSize;  // = number of residuals
 constexpr int kNumParams = 4;                        // theta, tx, ty, phi
 constexpr int kWindowSize = 48;                      // template gradient window, kWindowSize x kWindowSize x (Ix, Iy)
 
-// Number of partial sums of each sum of pass 1, equal to the latency of a float addition in the HLS kernel (8 cycles
+// Number of partial sums of each sum P_k of pass 1, equal to the latency of a float addition in the HLS kernel (8 cycles
 // at 5 ns). A sum S += x carried from one pixel to the next makes each pixel wait for the addition of the previous one,
 // so the pipeline could start a pixel only every 8 cycles. With 8 partial sums, a partial sum is added to only every
 // 8th pixel, by then its previous addition is finished, and a pixel can start every cycle.
 constexpr int kNumPartialSums = 8;
 
+// Number of partial sums of S. S is accumulated in a small memory rather than in registers (see pass 1), and reading
+// the partial sum, adding to it and writing it back takes about 10 cycles: with 8 partial sums a pixel could start
+// only every 2 cycles, with 16 every cycle. A power of 2, so that i mod kNumPartialSumsS is i & (kNumPartialSumsS - 1).
+constexpr int kNumPartialSumsS = 16;
+
 // Adds x to the oldest partial sum, the last one, and puts the result first: a partial sum is added to again only
-// kNumPartialSums calls later. A shift register rather than part[i % kNumPartialSums], so that every index is a
-// constant: with an index known only at run time, HLS cannot tell that consecutive pixels add to different partial
-// sums and keeps waiting for the previous addition.
+// kNumPartialSums calls later. Every index is a constant, so HLS sees the distance without a directive. Used for the
+// sums P_k. For S, HLS turns the copies into additions of 0, so S uses part[i mod 16] and a dependence directive.
 template <typename T>
 inline void accumulate(T part[kNumPartialSums], T x) {
   const T sum = part[kNumPartialSums - 1] + x;
@@ -44,6 +48,13 @@ template <typename T>
 inline T reduce(const T part[kNumPartialSums]) {
   static_assert(kNumPartialSums == 8, "reduce() is written for 8 partial sums");
   return ((part[0] + part[4]) + (part[2] + part[6])) + ((part[1] + part[5]) + (part[3] + part[7]));
+}
+
+// Sum of the partial sums of S, as a tree of 4 levels of additions.
+template <typename T>
+inline T reduceS(const T part[kNumPartialSumsS]) {
+  static_assert(kNumPartialSumsS == 2 * kNumPartialSums, "reduceS() is written for twice kNumPartialSums");
+  return reduce(part) + reduce(part + kNumPartialSums);
 }
 
 // ceres::CubicHermiteSpline for one value. The cubic goes through p1 at s = 0 and p2 at s = 1, with the slopes
@@ -149,6 +160,10 @@ inline bool bicubic(const T window[kWindowSize][kWindowSize][2], int row0, int c
 //   J_ik = (da_i/dk - a_i * P_k / S) / sqrt(S),  P_k = sum_j a_j * da_j/dk
 // S and the four sums P_k need every pixel, hence two passes over the patch. Each sum is accumulated as
 // kNumPartialSums partial sums, added together at the end of pass 1, so its rounding differs from a sum in pixel order.
+// The pixel loop of pass 1 carries a label for the HLS directives, which no goto uses: hence the pragmas against
+// -Wunused-label.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-label"
 template <typename T>
 int costKernel(const T window[kWindowSize][kWindowSize][2], int row0, int col0, const T event_term[kNumPixels],
                T origin_x, T origin_y, T theta, T tx, T ty, T phi, bool with_jacobian, T residuals[kNumPixels],
@@ -164,15 +179,16 @@ int costKernel(const T window[kWindowSize][kWindowSize][2], int row0, int col0, 
   T da_pix[kNumPixels][kNumParams];
 
   // Pass 1: a_i and its derivatives, partial sums of S and P_k
-  T S_part[kNumPartialSums];             // of a_j^2
+  T S_part[kNumPartialSumsS];             // of a_j^2
   T P_part[kNumParams][kNumPartialSums];  // of a_j * d a_j / d(theta, tx, ty, phi)
-  for (int l = 0; l < kNumPartialSums; ++l) {
+  for (int l = 0; l < kNumPartialSumsS; ++l)
     S_part[l] = T(0);
+  for (int l = 0; l < kNumPartialSums; ++l)
     for (int k = 0; k < kNumParams; ++k)
       P_part[k][l] = T(0);
-  }
   int outside = 0;
   for (int y = 0; y < kPatchSize; ++y) {
+  pass1:  // label of the loop for the HLS directives
     for (int x = 0; x < kPatchSize; ++x) {
       const int i = x + kPatchSize * y;
 
@@ -187,7 +203,12 @@ int costKernel(const T window[kWindowSize][kWindowSize][2], int row0, int col0, 
 
       const T a = g[0] * vx + g[1] * vy;
       a_pix[i] = a;
-      accumulate(S_part, a * a);
+      // pixel i adds to partial sum i mod 16, which pixel i + 16 adds to next. S_part stays a memory in HLS, with the
+      // directive dependence (inter, RAW, distance 16) on S_part, which tells the tool this distance. Not a shift
+      // register as for P_part: HLS turns the copies of a shift register of S_part into additions of 0, each as long as
+      // the addition that the split avoids. Nor registers: split into registers, S_part no longer exists as a variable,
+      // the directive no longer applies, and every register looks read and written at every pixel (distance 1).
+      S_part[i & (kNumPartialSumsS - 1)] += a * a;
       if (!with_jacobian)
         continue;
 
@@ -202,7 +223,7 @@ int costKernel(const T window[kWindowSize][kWindowSize][2], int row0, int col0, 
         accumulate(P_part[k], a * da_pix[i][k]);
     }
   }
-  const T S = T(1e-3) + reduce(S_part);
+  const T S = T(1e-3) + reduceS(S_part);
   T P[kNumParams];
   for (int k = 0; k < kNumParams; ++k)
     P[k] = reduce(P_part[k]);
@@ -222,6 +243,7 @@ int costKernel(const T window[kWindowSize][kWindowSize][2], int row0, int col0, 
   }
   return outside;
 }
+#pragma GCC diagnostic pop
 
 }  // namespace kernel
 }  // namespace x
