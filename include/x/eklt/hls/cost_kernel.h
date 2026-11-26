@@ -4,8 +4,8 @@
 // form that Vitis HLS synthesizes: fixed sizes, plain arrays, no Ceres, OpenCV or Eigen, no dynamic memory.
 //
 // Same two passes and formulas as ErrorRotationAnalytic (src/x/eklt/error_analytic.cpp), and the same bicubic
-// interpolation as ceres::BiCubicInterpolator (Ceres 1.14), but on a window of the template gradient around the
-// feature instead of the whole image.
+// interpolation as ceres::BiCubicInterpolator (Ceres 1.14), computed in another order (see hermiteWeights) and on a
+// window of the template gradient around the feature instead of the whole image.
 //
 // T is the number type: float in EKLT-VIO (EKLT_COST=kernel) and for HLS, double only to check that the code gives
 // the same numbers as the original. Both come from this one source text, so they can only differ in precision.
@@ -57,16 +57,33 @@ inline T reduceS(const T part[kNumPartialSumsS]) {
   return reduce(part) + reduce(part + kNumPartialSums);
 }
 
-// ceres::CubicHermiteSpline for one value. The cubic goes through p1 at s = 0 and p2 at s = 1, with the slopes
-// (p2 - p0) / 2 and (p3 - p1) / 2 there. Returns its value f and its slope dfds at s, same expressions as Ceres.
+// The cubic of ceres::CubicHermiteSpline through p1 at s = 0 and p2 at s = 1, with the slopes (p2 - p0) / 2 and
+// (p3 - p1) / 2 there, written as weighted sums of the 4 values: f(s) = sum_j w_j(s) p_j, df/ds = sum_j dw_j(s) p_j.
+// Ceres computes the coefficients of the polynomial from the 4 values, then evaluates it: about 15 multiplications per
+// cubic, and bicubic() evaluates 12 cubics at only two values of s. The weights depend on s alone, so they are computed
+// once per s, and each cubic is then a dot product of 4 terms. Same cubic, other rounding than Ceres.
+//   w_0 = (-s^3 + 2 s^2 - s) / 2      dw_0 = (-3 s^2 + 4 s - 1) / 2
+//   w_1 = (3 s^3 - 5 s^2 + 2) / 2     dw_1 = (9 s^2 - 10 s) / 2
+//   w_2 = (-3 s^3 + 4 s^2 + s) / 2    dw_2 = (-9 s^2 + 8 s + 1) / 2
+//   w_3 = (s^3 - s^2) / 2             dw_3 = (3 s^2 - 2 s) / 2
 template <typename T>
-inline void cubicHermite(T p0, T p1, T p2, T p3, T s, T &f, T &dfds) {
-  const T a = T(0.5) * (-p0 + T(3.0) * p1 - T(3.0) * p2 + p3);
-  const T b = T(0.5) * (T(2.0) * p0 - T(5.0) * p1 + T(4.0) * p2 - p3);
-  const T c = T(0.5) * (-p0 + p2);
-  const T d = p1;
-  f = d + s * (c + s * (b + s * a));
-  dfds = c + s * (T(2.0) * b + T(3.0) * a * s);
+inline void hermiteWeights(T s, T w[4], T dw[4]) {
+  const T s2 = s * s;
+  const T h1 = T(0.5) * s, h2 = T(0.5) * s2, h3 = T(0.5) * s2 * s;  // s / 2, s^2 / 2, s^3 / 2
+  w[0] = (s2 - h3) - h1;
+  w[1] = (T(3.0) * h3 - T(5.0) * h2) + T(1.0);
+  w[2] = (T(4.0) * h2 - T(3.0) * h3) + h1;
+  w[3] = h3 - h2;
+  dw[0] = (T(2.0) * s - T(3.0) * h2) - T(0.5);
+  dw[1] = T(9.0) * h2 - T(5.0) * s;
+  dw[2] = (T(4.0) * s - T(9.0) * h2) + T(0.5);
+  dw[3] = T(3.0) * h2 - s;
+}
+
+// sum_j w_j p_j, as a tree of additions
+template <typename T>
+inline T dot4(const T w[4], T p0, T p1, T p2, T p3) {
+  return (w[0] * p0 + w[1] * p1) + (w[2] * p2 + w[3] * p3);
 }
 
 // first row or column of the 4x4 cells, clamped so that the 4 cells stay inside the window
@@ -132,17 +149,24 @@ inline bool bicubic(const T window[kWindowSize][kWindowSize][2], int row0, int c
         cell[j][m][k] = select4(br, by_col[0][m][k], by_col[1][m][k], by_col[2][m][k], by_col[3][m][k]);
   }
 
+  // weights of the cubic along the columns (at sc) and across the rows (at sr)
+  T w_col[4], dw_col[4], w_row[4], dw_row[4];
+  hermiteWeights(sc, w_col, dw_col);
+  hermiteWeights(sr, w_row, dw_row);
+
   // along each of the 4 rows: value and slope along the columns at sc
   T f_row[4][2], dfdc_row[4][2];
   for (int j = 0; j < 4; ++j)
-    for (int k = 0; k < 2; ++k)
-      cubicHermite(cell[j][0][k], cell[j][1][k], cell[j][2][k], cell[j][3][k], sc, f_row[j][k], dfdc_row[j][k]);
+    for (int k = 0; k < 2; ++k) {
+      f_row[j][k] = dot4(w_col, cell[j][0][k], cell[j][1][k], cell[j][2][k], cell[j][3][k]);
+      dfdc_row[j][k] = dot4(dw_col, cell[j][0][k], cell[j][1][k], cell[j][2][k], cell[j][3][k]);
+    }
 
   // across the rows at sr: the value and the slope along the rows, then the slope along the columns
   for (int k = 0; k < 2; ++k) {
-    cubicHermite(f_row[0][k], f_row[1][k], f_row[2][k], f_row[3][k], sr, f[k], dfdr[k]);
-    T unused;
-    cubicHermite(dfdc_row[0][k], dfdc_row[1][k], dfdc_row[2][k], dfdc_row[3][k], sr, dfdc[k], unused);
+    f[k] = dot4(w_row, f_row[0][k], f_row[1][k], f_row[2][k], f_row[3][k]);
+    dfdr[k] = dot4(dw_row, f_row[0][k], f_row[1][k], f_row[2][k], f_row[3][k]);
+    dfdc[k] = dot4(w_row, dfdc_row[0][k], dfdc_row[1][k], dfdc_row[2][k], dfdc_row[3][k]);
   }
   return inside;
 }
